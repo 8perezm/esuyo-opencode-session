@@ -382,6 +382,19 @@ export default Plugin.define({
                       labelColor: context.theme.text.muted,
                       valueColor: context.theme.text.base,
                     }),
+                    h(Show, {
+                      get when() {
+                        return state().reasoning > 0;
+                      },
+                      children: (_show: unknown) => h(UsageRow, {
+                        label: "✦ think",
+                        get value() {
+                          return fmt(state().reasoning);
+                        },
+                        labelColor: context.theme.text.muted,
+                        valueColor: context.theme.text.base,
+                      }),
+                    }),
                     h(UsageRow, {
                       label: "▤ cache write",
                       get value() {
@@ -405,19 +418,6 @@ export default Plugin.define({
                       },
                       labelColor: context.theme.text.muted,
                       valueColor: context.theme.text.base,
-                    }),
-                    h(Show, {
-                      get when() {
-                        return state().reasoning > 0;
-                      },
-                      children: (_show: unknown) => h(UsageRow, {
-                        label: "✦ think",
-                        get value() {
-                          return fmt(state().reasoning);
-                        },
-                        labelColor: context.theme.text.muted,
-                        valueColor: context.theme.text.base,
-                      }),
                     }),
                     h("box", { height: 1, border: ["top"], borderColor: context.theme.border.base }),
                     h("box", {
