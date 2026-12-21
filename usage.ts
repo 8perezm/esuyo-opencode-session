@@ -32,6 +32,9 @@ export type SessionDetails = {
   toolFailed: number;
   subagents: number;
   subagentTokens: number;
+  subagentSucceeded: number;
+  subagentFailed: number;
+  subagentFailedTokens: number;
   models: number;
   topModel: string;
   topShare: number;
@@ -40,9 +43,13 @@ export type SessionDetails = {
   errored: number;
   retried: number;
   files: number;
+  topFiles: TopFileEntry[];
   ageMs: number;
   busyMs: number;
+  idleMs: number;
+  busyShare: number | null;
   avgStepMs: number;
+  stepP95Ms: number;
   slowestMs: number;
   slowestAgent: string;
   toolBusyMs: number;
@@ -65,6 +72,13 @@ export type ModelSplitEntry = {
   steps: number;
   tokens: number;
   cost: number;
+  cacheHit: number | null;
+};
+
+/** How many steps touched one file, from `snapshot.files` tallies. */
+export type TopFileEntry = {
+  file: string;
+  count: number;
 };
 
 /** `durationMs` is that tool's own merged run time, so the per-tool figures can exceed the
@@ -100,6 +114,13 @@ export type AgentSplitEntry = {
   cacheHit: number | null;
 };
 
+/** ModelSplitEntry plus the prompt-token tallies its cache hit rate is worked out from. */
+type ModelTally = ModelSplitEntry & {
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+};
+
 /** AgentSplitEntry plus the prompt-token tallies its cache hit rate is worked out from. */
 type AgentTally = AgentSplitEntry & {
   input: number;
@@ -127,6 +148,9 @@ export const EMPTY_DETAILS: SessionDetails = {
   toolFailed: 0,
   subagents: 0,
   subagentTokens: 0,
+  subagentSucceeded: 0,
+  subagentFailed: 0,
+  subagentFailedTokens: 0,
   models: 0,
   topModel: "",
   topShare: 0,
@@ -135,9 +159,13 @@ export const EMPTY_DETAILS: SessionDetails = {
   errored: 0,
   retried: 0,
   files: 0,
+  topFiles: [],
   ageMs: 0,
   busyMs: 0,
+  idleMs: 0,
+  busyShare: null,
   avgStepMs: 0,
+  stepP95Ms: 0,
   slowestMs: 0,
   slowestAgent: "",
   toolBusyMs: 0,
@@ -381,13 +409,14 @@ export function computeDetails(
   now: number = Date.now(),
 ): SessionDetails {
   const d: SessionDetails = { ...EMPTY_DETAILS };
-  const modelSteps = new Map<string, ModelSplitEntry>();
+  const modelSteps = new Map<string, ModelTally>();
   const toolSteps = new Map<string, ToolSplitEntry>();
   const toolIntervals = new Map<string, StepInterval[]>();
   const agentSteps = new Map<string, AgentTally>();
   const agentIntervals = new Map<string, StepInterval[]>();
-  const files = new Set<string>();
+  const files = new Map<string, number>();
   const steps: StepInterval[] = [];
+  const stepDurations: number[] = [];
   const toolTime: StepInterval[] = [];
   let slowestMs = 0;
   let slowestAgent = "";
@@ -445,10 +474,17 @@ export function computeDetails(
         steps: 0,
         tokens: 0,
         cost: 0,
+        cacheHit: null,
+        input: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
       };
     model.steps += 1;
     model.tokens += tokenSum(message.tokens);
     model.cost += message.cost ?? 0;
+    model.input += message.tokens?.input ?? 0;
+    model.cacheRead += message.tokens?.cache?.read ?? 0;
+    model.cacheWrite += message.tokens?.cache?.write ?? 0;
     modelSteps.set(modelID, model);
 
     if (message.finish === "length") d.truncated += 1;
@@ -468,12 +504,13 @@ export function computeDetails(
       }
     }
 
-    for (const file of message.snapshot?.files ?? []) files.add(file);
+    for (const file of message.snapshot?.files ?? []) files.set(file, (files.get(file) ?? 0) + 1);
 
     const started = message.time.created;
     const completed = message.time.completed;
     if (completed !== undefined && completed >= started) {
       steps.push([started, completed]);
+      stepDurations.push(completed - started);
       const agentStep = agentIntervals.get(agent) ?? [];
       agentStep.push([started, completed]);
       agentIntervals.set(agent, agentStep);
@@ -485,6 +522,10 @@ export function computeDetails(
   }
 
   d.files = files.size;
+  d.topFiles = [...files.entries()]
+    .map(([file, count]) => ({ file, count }))
+    .sort((a, b) => b.count - a.count || a.file.localeCompare(b.file))
+    .slice(0, 5);
   d.models = modelSteps.size;
   const top = [...modelSteps.entries()].sort((a, b) => b[1].steps - a[1].steps)[0];
   if (top) {
@@ -492,7 +533,16 @@ export function computeDetails(
     d.topShare = messages.length > 0 ? Math.round((top[1].steps / messages.length) * 100) : 0;
   }
 
-  d.modelSplit = [...modelSteps.values()].sort((a, b) => b.tokens - a.tokens || b.steps - a.steps);
+  d.modelSplit = [...modelSteps.values()]
+    .map((model) => ({
+      id: model.id,
+      providerID: model.providerID,
+      steps: model.steps,
+      tokens: model.tokens,
+      cost: model.cost,
+      cacheHit: cacheRate(model.input, model.cacheRead, model.cacheWrite),
+    }))
+    .sort((a, b) => b.tokens - a.tokens || b.steps - a.steps);
   d.toolSplit = [...toolSteps.values()]
     .map((tool) => ({ ...tool, durationMs: mergedDuration(toolIntervals.get(tool.name) ?? []) }))
     .sort((a, b) => b.calls - a.calls || a.name.localeCompare(b.name));
@@ -511,6 +561,10 @@ export function computeDetails(
       cost: session.cost,
     }))
     .sort((a, b) => b.tokens - a.tokens);
+  d.subagentSucceeded = d.subagentList.filter((entry) => entry.outcome === "succeeded").length;
+  const failedSubagents = d.subagentList.filter((entry) => entry.outcome === "failed");
+  d.subagentFailed = failedSubagents.length;
+  d.subagentFailedTokens = failedSubagents.reduce((sum, entry) => sum + entry.tokens, 0);
 
   d.agentSplit = [...agentSteps.values()]
     .map((entry) => ({
@@ -530,8 +584,15 @@ export function computeDetails(
 
   d.ageMs = Math.max(0, now - root.time.created);
   d.busyMs = mergedDuration(steps);
+  d.idleMs = Math.max(0, d.ageMs - d.busyMs);
+  d.busyShare = d.ageMs > 0 ? Math.round((d.busyMs / d.ageMs) * 100) : null;
   d.slowestMs = slowestMs;
   d.slowestAgent = slowestAgent;
+  // Nearest-rank p95: one slow outlier should not hide the typical tail.
+  d.stepP95Ms =
+    stepDurations.length > 0
+      ? [...stepDurations].sort((a, b) => a - b)[Math.ceil(stepDurations.length * 0.95) - 1]!
+      : 0;
   d.avgStepMs =
     steps.length > 0
       ? Math.round(steps.reduce((sum, [start, end]) => sum + (end - start), 0) / steps.length)

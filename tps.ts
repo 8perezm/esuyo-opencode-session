@@ -10,8 +10,10 @@ export type StreamSample = {
 export const STREAM_WINDOW_MS = 5_000;
 export const LIVE_STALE_MS = 1_500;
 export const SINGLE_SAMPLE_MS = 1_000;
-/** Redelivered step events share one id; the window only needs to cover replay bursts. */
-export const MAX_SEEN_STEP_EVENTS = 500;
+/** Redelivered step events share one id. The cap must comfortably outlast a long
+ *  session's step count (started+ended IDs per step) or evicted IDs let a late
+ *  durable replay double-count tokens into AVG; 20k ≈ 10k steps per TUI run. */
+export const MAX_SEEN_STEP_EVENTS = 20_000;
 
 /** Timing of one model step. Keyed by the assistant message that owns it. */
 export type StepTiming = {
@@ -20,6 +22,8 @@ export type StepTiming = {
   firstResponseAt?: number;
   lastTokenAt?: number;
   lastToolCallAt?: number;
+  /** Provider response body ended (session.step.streamed) — generation end, before tool settlement. */
+  streamedAt?: number;
 };
 
 export type SessionAverage = {
@@ -39,6 +43,11 @@ export type TrackerState = {
   liveSamplesDroppedBySession: Record<string, boolean>;
   /** Last live rate observed per session, kept on screen once streaming goes stale. */
   lastLiveTpsBySession: Record<string, number>;
+  /** Tracker creation time. History seeding only folds in steps completed at or before
+   *  this instant; anything later arrived (or will arrive) as live events. */
+  createdAtMs: number;
+  /** Sessions whose AVG/TTFT totals were seeded from fetched history (once per session). */
+  seededSessionIDs: Set<string>;
   /** Recently seen step event ids. Step events are durable (at-least-once), and the
    *  log shows the same step.ended redelivered up to 12 times; without dedupe every
    *  redelivery adds the step's tokens to the session average again. */
@@ -130,6 +139,8 @@ export function createTrackerState(): TrackerState {
     lastGapMsBySession: {},
     liveSamplesDroppedBySession: {},
     lastLiveTpsBySession: {},
+    createdAtMs: Date.now(),
+    seededSessionIDs: new Set(),
     seenStepEventIDs: new Set(),
   };
 }
@@ -246,7 +257,8 @@ export function handleStepEnded(
   let record: TpsLogRecord | undefined;
   const totalTokens = tokens.output + tokens.reasoning;
   if (typeof timing.firstResponseAt === "number" && totalTokens > 0) {
-    const endAt = finish === "tool-calls" ? (timing.lastToolCallAt ?? now) : now;
+    const endAt =
+      finish === "tool-calls" ? (timing.streamedAt ?? timing.lastToolCallAt ?? now) : now;
     const durationMs = Math.max(endAt - timing.firstResponseAt, 1);
     const ttftMs = Math.max(timing.firstResponseAt - timing.requestStartAt, 0);
     // The session average runs on wall-clock time per step (request start to finish),
@@ -309,8 +321,36 @@ export function handleToolCalled(
   clearLiveSamples(tracker, sessionID);
   const timing = tracker.timingByMessage[assistantMessageID];
   if (!timing) return;
-  timing.firstResponseAt = timing.firstResponseAt ?? now;
+  // Deliberately NOT a first response: the tool call is the *end* of the step's
+  // generation. Posing as firstResponseAt here collapsed streamed duration to ~0
+  // on tool-only steps (whose tool-input deltas carry the actual first output).
   timing.lastToolCallAt = now;
+}
+
+export function handleToolInputDelta(
+  tracker: TrackerState,
+  sessionID: string,
+  assistantMessageID: string,
+  delta: string,
+  now: number = Date.now(),
+): void {
+  appendSample(tracker, sessionID, assistantMessageID, {
+    at: now,
+    tokens: estimateStreamTokens(delta),
+  });
+}
+
+/** `session.step.streamed` fires when the provider response body ends (before tool
+ *  settlement) — a generation *end*, not a first response. Recorded as streamedAt so
+ *  tool-call steps end generation there instead of at tool-settlement time. */
+export function handleStepStreamed(
+  tracker: TrackerState,
+  assistantMessageID: string,
+  now: number,
+): void {
+  const timing = tracker.timingByMessage[assistantMessageID];
+  if (!timing) return;
+  tracker.timingByMessage[assistantMessageID] = { ...timing, streamedAt: now };
 }
 
 export function handleTextDelta(
@@ -324,6 +364,57 @@ export function handleTextDelta(
     at: now,
     tokens: estimateStreamTokens(delta),
   });
+}
+
+export type HistoryStep = {
+  tokens: number;
+  wallMs: number;
+  ttftMs?: number;
+  createdAt: number;
+  completedAt: number;
+};
+
+/** Seed AVG/TTFT (and the GAP baseline) from already-fetched completed messages so a
+ *  resumed session does not show all dashes until a live step completes. Runs once per
+ *  session and folds in only steps completed before the tracker existed — anything
+ *  later is counted from live events, so nothing double-counts. Per-message wall time
+ *  here spans tool execution inside the message, so seeded AVG reads slightly
+ *  conservative on tool-heavy history versus the per-step live definition. */
+export function seedFromHistory(
+  tracker: TrackerState,
+  sessionID: string,
+  entries: ReadonlyArray<HistoryStep>,
+): boolean {
+  if (tracker.seededSessionIDs.has(sessionID)) return false;
+  tracker.seededSessionIDs.add(sessionID);
+  const seeded = entries
+    .filter((entry) => entry.tokens > 0 && entry.wallMs > 0 && entry.completedAt <= tracker.createdAtMs)
+    .sort((a, b) => a.completedAt - b.completedAt);
+  if (seeded.length === 0) return false;
+  const totals = tracker.sessionAverageByID[sessionID] ?? {
+    totalTokens: 0,
+    totalDurationMs: 0,
+    totalTtftMs: 0,
+    stepCount: 0,
+  };
+  for (const entry of seeded) {
+    totals.totalTokens += entry.tokens;
+    totals.totalDurationMs += entry.wallMs;
+    if (entry.ttftMs !== undefined && entry.ttftMs >= 0) {
+      totals.totalTtftMs += entry.ttftMs;
+      totals.stepCount += 1;
+    }
+  }
+  tracker.sessionAverageByID[sessionID] = totals;
+  const last = seeded[seeded.length - 1]!;
+  if (tracker.lastCompletedAtBySession[sessionID] === undefined) {
+    tracker.lastCompletedAtBySession[sessionID] = last.completedAt;
+  }
+  if (seeded.length > 1 && tracker.lastGapMsBySession[sessionID] === undefined) {
+    const gap = last.createdAt - seeded[seeded.length - 2]!.completedAt;
+    if (gap >= 0) tracker.lastGapMsBySession[sessionID] = gap;
+  }
+  return true;
 }
 
 export function sessionAverageRate(tracker: TrackerState, sessionID: string): string | undefined {

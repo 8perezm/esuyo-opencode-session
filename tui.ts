@@ -20,10 +20,13 @@ import {
   handleStepEnded,
   handleStepFailed,
   handleStepStarted,
+  handleStepStreamed,
   handleTextDelta,
   handleToolCalled,
+  handleToolInputDelta,
   logLine,
   pruneSamples,
+  seedFromHistory,
   statusTextFor,
   type TrackerState,
 } from "./tps";
@@ -165,6 +168,33 @@ export default Plugin.define({
 
         totals.details = computeDetails(root, descendants.sessions, assistantMessages, pricingModels);
 
+        // Seed the footer averages from this session's completed history (once; steps
+        // completed after the tracker started arrive via live events instead).
+        if (
+          seedFromHistory(
+            tpsTracker,
+            sessionID,
+            rootMessages.flatMap((message) => {
+              const completed = message.time.completed;
+              if (completed === undefined || !message.tokens) return [];
+              const tokens = (message.tokens.output ?? 0) + (message.tokens.reasoning ?? 0);
+              // No ttftMs: message times carry no first-token field (`streamed` is when
+              // the response body *ended*), so historical TTFT is not derivable and
+              // stays live-only. AVG seeds from whole-message wall time.
+              return [
+                {
+                  tokens,
+                  wallMs: completed - message.time.created,
+                  createdAt: message.time.created,
+                  completedAt: completed,
+                },
+              ];
+            }),
+          )
+        ) {
+          bumpTps();
+        }
+
         if (disposed || currentLoadID !== loadID) return;
         setState(totals);
       } catch (error) {
@@ -233,7 +263,18 @@ export default Plugin.define({
         sampleDelta(event.data.sessionID, event.data.assistantMessageID, event.data.delta, stamp(event)),
       ),
       context.data.on("session.step.started", (event) => {
-        handleStepStarted(tpsTracker, event.data.sessionID, event.data.assistantMessageID, stamp(event), event.id);
+        // `data.started` is when the step began generating; the event's `created`
+        // lands near step end on this host, which collapsed wall/TTFT to ~0.
+        const startedAt = Number.isFinite(event.data.started) ? event.data.started : stamp(event);
+        handleStepStarted(tpsTracker, event.data.sessionID, event.data.assistantMessageID, startedAt, event.id);
+        bumpTps();
+      }),
+      context.data.on("session.step.streamed", (event) => {
+        handleStepStreamed(tpsTracker, event.data.assistantMessageID, stamp(event));
+        bumpTps();
+      }),
+      context.data.on("session.tool.input.delta", (event) => {
+        handleToolInputDelta(tpsTracker, event.data.sessionID, event.data.assistantMessageID, event.data.delta, stamp(event));
         bumpTps();
       }),
       context.data.on("session.step.ended", (event) => {

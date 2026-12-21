@@ -10,6 +10,7 @@ import type {
   OpenCodeClient,
   SessionInfo as Session,
 } from "@opencode/client";
+import { bar, clipMiddle, wrapText } from "../format";
 import {
   combineCosts,
   computeDetails,
@@ -31,11 +32,14 @@ import {
   handleStepEnded,
   handleStepFailed,
   handleStepStarted,
+  handleStepStreamed,
   handleTextDelta,
   handleToolCalled,
+  handleToolInputDelta,
   lastGap,
   liveTps,
   pruneSamples,
+  seedFromHistory,
   sessionAverageRate,
   sessionTtft,
   statusTextFor,
@@ -274,6 +278,30 @@ describe("cost estimation", () => {
     });
     expect(estimateCost([message], [model])).toBe(0);
     expect(computeTotals([message])).toMatchObject({ input: 0, turns: 1 });
+  });
+});
+
+describe("format helpers for the details page", () => {
+  test("bar() clamps, fills proportionally and never hides a non-zero share", () => {
+    expect(bar(0, 8)).toBe("--------");
+    expect(bar(1, 8)).toBe("########");
+    expect(bar(0.5, 8)).toBe("####----");
+    expect(bar(0.01, 8)).toBe("#-------");
+    expect(bar(2, 4)).toBe("####");
+    expect(bar(-1, 4)).toBe("----");
+    expect(bar(Number.NaN, 4)).toBe("----");
+  });
+
+  test("clipMiddle() keeps the tail that distinguishes near-identical labels", () => {
+    expect(clipMiddle("short", 27)).toBe("short");
+    expect(clipMiddle("Translate welcome keys batch 4", 27)).toBe("Translate welcome ke…atch 4");
+    expect(clipMiddle("Translate welcome keys batch 4", 27)).toHaveLength(27);
+  });
+
+  test("wrapText() wraps on words and hard-chunks overlong words", () => {
+    expect(wrapText("one two three four", 7)).toEqual(["one two", "three", "four"]);
+    expect(wrapText("abcdefghij", 4)).toEqual(["abcd", "efgh", "ij"]);
+    expect(wrapText("", 8)).toEqual([""]);
   });
 });
 
@@ -537,6 +565,53 @@ describe("expanded session details", () => {
         tokens: 66,
         cost: 1,
       },
+    ]);
+  });
+
+  test("derives idle time, busy share, p95, subagent outcomes and top files", () => {
+    const root = session("root");
+    root.time = { created: 0, updated: 100_000 };
+    const spans: AssistantMessage[] = [];
+    for (let i = 0; i < 20; i++) {
+      const step = assistant(`step-${i}`);
+      // 19 steps of 1s and one of 10s, back to back from t=0
+      const start = i === 19 ? 19_000 : i * 1_000;
+      step.time = { created: start, completed: start + (i === 19 ? 10_000 : 1_000) };
+      step.snapshot = { files: i < 3 ? ["b.ts", "a.ts"] : ["a.ts"] };
+      spans.push(step);
+    }
+    const failed = session("failed-child");
+    failed.outcome = "failed";
+    const ok = session("ok-child");
+    ok.outcome = "succeeded";
+
+    const details = computeDetails(root, [failed, ok, session("pending")], spans, undefined, 100_000);
+
+    // busy is the union 0..29s; age is 100s, so 71s was idle waiting on the user/provider
+    expect(details.busyMs).toBe(29_000);
+    expect(details.idleMs).toBe(71_000);
+    expect(details.busyShare).toBe(29);
+    // p95 of twenty durations (19×1s, 1×10s) is the 19th value: still 1s
+    expect(details.stepP95Ms).toBe(1_000);
+    expect(details.subagentSucceeded).toBe(1);
+    expect(details.subagentFailed).toBe(1);
+    expect(details.subagentFailedTokens).toBe(66);
+    expect(details.topFiles).toEqual([
+      { file: "a.ts", count: 20 },
+      { file: "b.ts", count: 3 },
+    ]);
+    // no completed steps and no age: share is null, not a misleading 0%
+    expect(computeDetails(session("root"), [], [assistant("bare")], undefined, 0).busyShare).toBeNull();
+    expect(computeDetails(session("root"), [], [assistant("bare")], undefined, 0).stepP95Ms).toBe(0);
+  });
+
+  test("reports each model's cache hit rate", () => {
+    const cached = assistant("cached");
+    cached.model = { id: "fast", providerID: "p" };
+    cached.tokens = { input: 10, output: 1, reasoning: 0, cache: { read: 90, write: 0 } };
+
+    expect(computeDetails(session("root"), [], [cached], undefined, 0).modelSplit).toEqual([
+      { id: "fast", providerID: "p", steps: 1, tokens: 101, cost: 0.5, cacheHit: 90 },
     ]);
   });
 
@@ -839,11 +914,19 @@ test("details page renders the breakdown and closes without extra requests", asy
   child.time = { created: 0, updated: 61_000 };
   const grandchild = session("grandchild");
   grandchild.parentID = "child";
+  // Seven more children (one failed) so the subagent list exceeds the 8-row cap
+  // and the "+N more" expand toggle has something to reveal.
+  const extras = Array.from({ length: 7 }, (_, index) => {
+    const extra = session(`batch-${index + 3}`);
+    extra.title = `batch ${index + 3}`;
+    if (index === 0) extra.outcome = "failed";
+    return extra;
+  });
   const requests = { sessionGet: 0, sessionList: 0, messageList: 0 };
   const client = {
     session: {
       get: async () => { requests.sessionGet += 1; return root; },
-      list: async () => { requests.sessionList += 1; return { data: [child, grandchild], cursor: {} }; },
+      list: async () => { requests.sessionList += 1; return { data: [child, grandchild, ...extras], cursor: {} }; },
     },
     message: {
       list: async () => { requests.messageList += 1; return { data: [turn], cursor: {} }; },
@@ -852,6 +935,7 @@ test("details page renders the breakdown and closes without extra requests", asy
 
   const color = RGBA.fromHex("#c6d0f5");
   const muted = RGBA.fromHex("#949cbb");
+  const errorColor = RGBA.fromHex("#e78284");
   const pages: Array<{ name: string; render: (input: { data?: Record<string, unknown> }) => any }> = [];
   const navigations: unknown[] = [];
   const modes: string[] = [];
@@ -896,7 +980,7 @@ test("details page renders the breakdown and closes without extra requests", asy
       },
     },
     theme: {
-      text: { base: color, muted, feedback: { info: { base: muted }, warning: { base: muted }, error: { base: muted } } },
+      text: { base: color, muted, feedback: { info: { base: muted }, warning: { base: muted }, error: { base: errorColor } } },
       border: { base: muted },
     },
   } as unknown as Context;
@@ -906,7 +990,7 @@ test("details page renders the breakdown and closes without extra requests", asy
     return claim.render({ sessionID: "root" });
   }, { width: 72, height: 20 });
   try {
-    await sidebar.waitForFrame((frame) => frame.includes("3 turns"));
+    await sidebar.waitForFrame((frame) => frame.includes("10 turns"));
   } finally {
     await sidebar.dispose();
   }
@@ -938,7 +1022,7 @@ test("details page renders the breakdown and closes without extra requests", asy
   expect(requests).toEqual(requestsAfterLoad);
 
   const pageRoute = navigations[1] as { data: Record<string, unknown> };
-  const view = await testRender(() => pages[0]!.render({ data: pageRoute.data }), { width: 90, height: 44 });
+  const view = await testRender(() => pages[0]!.render({ data: pageRoute.data }), { width: 90, height: 64 });
   try {
     await view.waitForFrame((frame) => frame.includes("Session Details"));
     const page = view.captureCharFrame();
@@ -966,19 +1050,63 @@ test("details page renders the breakdown and closes without extra requests", asy
     expect(page).toContain("3 levels");
     expect(page).toContain("explore · succeeded · 1m · 66 · $1.00");
     expect(page).toContain("ø 8.9%");
-    expect(page).toContain("$1.50");
+    expect(page).toContain("$5.00");
+    // verdict strip: cost, cache rate and issue counts up top, before Tokens
+    const verdict = page.split("\n").find((line) => line.includes("$10.00"))!;
+    // priority fit: cost + cache + busy + issues fill the line, so the failed-subagent
+    // segment (lowest priority) is the one dropped
+    expect(verdict).toContain("ø 5.6% cache");
+    expect(verdict).not.toContain("subagents failed");
+    expect(verdict).toContain("× 10 errored");
+    expect(page.indexOf("$10.00")).toBeLessThan(page.indexOf("Tokens"));
+    // proportional bars and the new timing rows
+    expect(page).toContain("########");
+    expect(page).toContain("○ idle");
+    expect(page).toContain("→ p95");
+    expect(page).toContain("tui.tsx");
+    expect(page).toContain("+1 more");
+    expect(page).not.toContain("batch 9");
+    expect(page).toContain("click to open");
+    // a failed subagent's value is painted in the error colour
+    const batchLine = view.captureSpans().lines.find((line) =>
+      line.spans.some((span) => span.text.includes("batch 3")),
+    )!;
+    expect(batchLine.spans.find((span) => span.text.includes("failed"))?.fg.equals(errorColor)).toBe(true);
 
     const toolsRow = page.split("\n").find((line) => line.includes("▣ tools"))!;
     expect(toolsRow).toContain("4s");
 
     const inRow = page.split("\n").find((line) => line.includes("↑ in"))!;
-    expect(inRow.indexOf("150")).toBeGreaterThanOrEqual(70);
+    expect(inRow.indexOf("500")).toBeGreaterThanOrEqual(70);
     expect(modes).toEqual([]);
     expect(requests).toEqual(requestsAfterLoad);
     expect(closeLayer().enabled!()).toBe(true);
 
     close.run!();
     expect(lastNavigation()).toEqual({ type: "session", sessionID: "root" });
+    expect(requests).toEqual(requestsAfterLoad);
+
+    // "+1 more" expands the subagent list locally — still no requests
+    const clickLine = async (needle: string) => {
+      const lines = view.captureCharFrame().split("\n");
+      for (let y = 0; y < lines.length; y++) {
+        const x = lines[y]!.indexOf(needle);
+        if (x >= 0) {
+          await view.mockMouse.click(x, y);
+          return true;
+        }
+      }
+      return false;
+    };
+    expect(await clickLine("+1 more")).toBe(true);
+    await view.waitForFrame((frame) => frame.includes("batch 9"));
+    expect(view.captureCharFrame()).toContain("− show less");
+    expect(requests).toEqual(requestsAfterLoad);
+
+    // clicking a subagent row opens that child session
+    expect(await clickLine("explore the auth module")).toBe(true);
+    await view.flush();
+    expect(lastNavigation()).toEqual({ type: "session", sessionID: "child" });
     expect(requests).toEqual(requestsAfterLoad);
   } finally {
     await view.dispose();
@@ -1279,15 +1407,78 @@ describe("throughput tracker", () => {
     expect(sessionAverageRate(tracker, "s1")).toBe("50.0");
   });
 
+  test("tool-input deltas are a step's first response; a bare tool call is not", () => {
+    const tracker = createTrackerState();
+    handleStepStarted(tracker, "s1", "m1", 1_000);
+    // a pure tool-call step: no text, only streaming tool input, then the call, then end
+    handleToolInputDelta(tracker, "s1", "m1", "{\"path\":", 3_000);
+    handleToolInputDelta(tracker, "s1", "m1", "\"tui.ts\"}", 5_000);
+    handleToolCalled(tracker, "s1", "m1", 5_500);
+    const record = handleStepEnded(tracker, "s1", "m1", "tool-calls", { output: 100, reasoning: 0 }, 5_500);
+
+    // streamed generation ran 3s→5.5s; wall (for AVG) ran 1s→5.5s — neither collapses to ~0
+    expect(record?.ttftMs).toBe(2_000);
+    expect(record?.durationMs).toBe(2_500);
+    expect(record?.avgTps).toBeCloseTo(40);
+
+    // without any streamed content the step contributes nothing to AVG/TTFT
+    const bare = createTrackerState();
+    handleStepStarted(bare, "s1", "m2", 1_000);
+    handleToolCalled(bare, "s1", "m2", 4_000);
+    expect(handleStepEnded(bare, "s1", "m2", "tool-calls", { output: 100, reasoning: 0 }, 4_000)).toBeUndefined();
+    expect(sessionAverageRate(bare, "s1")).toBeUndefined();
+  });
+
+  test("step.streamed marks generation end, not first response", () => {
+    const tracker = createTrackerState();
+    handleStepStarted(tracker, "s1", "m1", 1_000);
+    handleStepStreamed(tracker, "m1", 4_000);
+    // no delta was ever observed, so the step still contributes nothing
+    expect(handleStepEnded(tracker, "s1", "m1", "stop", { output: 150, reasoning: 50 }, 6_000)).toBeUndefined();
+
+    // with a real first response, a tool-calls step ends generation at streamedAt
+    handleStepStarted(tracker, "s1", "m2", 10_000);
+    handleToolInputDelta(tracker, "s1", "m2", "{", 12_000);
+    handleStepStreamed(tracker, "m2", 14_000);
+    handleToolCalled(tracker, "s1", "m2", 14_500);
+    const record = handleStepEnded(tracker, "s1", "m2", "tool-calls", { output: 80, reasoning: 0 }, 20_000);
+    // generation ran first-delta 12s → body end 14s; tool execution to 20s is excluded
+    expect(record?.durationMs).toBe(2_000);
+    expect(record?.ttftMs).toBe(2_000);
+  });
+
+  test("history seeding folds in pre-tracker steps once and sets the gap baseline", () => {
+    const tracker = createTrackerState();
+    tracker.createdAtMs = 100_000;
+    const seeded = seedFromHistory(tracker, "s1", [
+      { tokens: 300, wallMs: 10_000, ttftMs: 2_000, createdAt: 40_000, completedAt: 50_000 },
+      { tokens: 100, wallMs: 5_000, createdAt: 60_000, completedAt: 65_000 },
+      // completed after the tracker started: live events own this one
+      { tokens: 999, wallMs: 1_000, ttftMs: 0, createdAt: 150_000, completedAt: 151_000 },
+    ]);
+
+    expect(seeded).toBe(true);
+    // 400 tokens over 15s of wall time; TTFT averaged over the one step that reported it
+    expect(sessionAverageRate(tracker, "s1")).toBe("26.7");
+    expect(sessionTtft(tracker, "s1")).toBe("2.0s");
+    // gap baseline: last seeded step started 10s after the previous one completed
+    expect(lastGap(tracker, "s1")).toBe("10s");
+    // a second seed (next refresh) must not double-count
+    expect(seedFromHistory(tracker, "s1", [
+      { tokens: 300, wallMs: 10_000, ttftMs: 2_000, createdAt: 40_000, completedAt: 50_000 },
+    ])).toBe(false);
+    expect(sessionAverageRate(tracker, "s1")).toBe("26.7");
+  });
+
   test("drops live samples on tool calls and session interrupts", () => {
     const tracker = createTrackerState();
     handleStepStarted(tracker, "s1", "m1", 1_000);
     handleTextDelta(tracker, "s1", "m1", "hello world", 1_200);
     const fresh = liveTps(tracker, "s1", false, 1_300);
     expect(fresh).toBeDefined();
-    // Idle or stale reads keep the last observed rate instead of blanking to "-".
+    // Idle or stale reads keep the last observed rate on screen instead of blanking to "-".
     expect(liveTps(tracker, "s1", true, 1_300)).toBe(fresh);
-    expect(liveTps(tracker, "s1", false, 60_000)).toBe(fresh);
+    expect(liveTps(tracker, "s1", false, 600_000)).toBe(fresh);
 
     handleToolCalled(tracker, "s1", "m1", 1_400);
     expect(tracker.streamSamplesBySession["s1"]).toBeUndefined();
