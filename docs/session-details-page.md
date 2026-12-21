@@ -313,3 +313,40 @@ retries row, the family depth, a subagent's outcome, an agent's cost and cache s
 duration. A later test renders a session with no cost and no activity and asserts the `Cost` and
 `Activity` headings are gone while `Tokens` and `Timing` remain. Baseline is now
 **31 pass / 134 assertions**.
+
+### Fourth round: verdict strip, bars, outcomes (2026-12-21, branch `feat/session-details-redesign`)
+
+Presentation pass driven by a live screenshot of a cache-dominated session whose errors and
+failed subagents were buried at row ~20. Plan and task list: `session-details-redesign.md`.
+Still 78 columns and zero extra requests; the label column gave up 4 columns (34 → 30) and the
+value column 5 (44 → 39) for a 9-column proportional-bar column.
+
+- **Verdict strip** under the identity line: cost (+ mode), saved, cache rate, `busy · % of age`,
+  issues, failed-subagent waste. Segments are picked by priority (issues first) and rendered in
+  reading order, dropped whole when they would not fit — never clipped mid-segment.
+- **Bars** (`format.ts bar()`, ASCII `#`/`-` — Block Elements `█`/`░` were tried first and
+  rendered as wrapping slabs in the user's live font): Tokens rows by share of total (cache hit rate by share
+  of prompt); split rows by tokens, except tools, which use duration when any tool reports it
+  and call count otherwise — `shell 117 · 22m` vs `edit 216 · 9s` was invisible sorted by calls.
+- **Outcome colour**: subagent values in error/warning colour for `failed`/`interrupted`, tool
+  rows with failures in warning. Labels stay muted.
+- **Wrapped prose**: `× last error` and `↻ retries` word-wrap (`format.ts wrapText()`) under
+  their label instead of clipping mid-word at the value column.
+- **Timing**: `○ idle` (age − busy, only when some busy time exists), `→ p95` step, busy gains
+  `% of age`, slowest gains `×N avg` at ≥2× average. `▤ cache write` hides at 0, like `think`.
+- **Models** gain per-model cache-hit rate; **Activity** gains the top-5 touched files
+  (basename + `count×`, from `snapshot.files` tallies that were previously unique-count only).
+- **`+N more` expands locally** (click toggles `− show less`); **subagent rows navigate** to the
+  child session (`router.navigate`, try/catch-guarded) with a `click to open` hint. Child-session
+  routing is **not yet live-verified** — if the host rejects it, the click is a no-op and the
+  route should be revisited.
+
+Also from the live check: the page box reserves a 3-column gutter inside the scrollbox
+(`maxWidth: PAGE_CONTENT_WIDTH + 5`) because the scrollbar thumb overlays the viewport's
+right edge and ate the last digits of every value once the page outgrew the viewport;
+subagent titles middle-clip (`clipMiddle`) so the batch number at the tail stays visible.
+
+New `SessionDetails` fields, all from the existing pass: `idleMs`, `busyShare` (null at age 0),
+`stepP95Ms` (nearest-rank), `subagentSucceeded`/`subagentFailed`/`subagentFailedTokens`,
+`topFiles`, `ModelSplitEntry.cacheHit`. Deferred: two-column wide layout, lazy `session.diff`
+file stats, activity timeline. Baseline now **46 pass / 237 assertions**.
