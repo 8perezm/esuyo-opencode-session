@@ -150,6 +150,27 @@ Some rows need a word of explanation:
 - **`× last error`** is the most recent provider error in the session family, with its
   status when the provider sent one. Long messages are clipped to the value column.
 
+## Session tab commands
+
+Two command-palette commands (group `session`, no default keybind or slash name — bind them in
+your keymap config by id if you want keys for them):
+
+- **Open all running sessions in tabs** (`session.tabs.openRunning`) — opens a tab for every
+  root session with a running member (a running subagent counts for its root), skipping tabs
+  that are already open. Opening never switches focus, so you stay on the current session.
+  A toast reports how many tabs were opened.
+- **Close all session tabs** (`session.tabs.closeAll`) — closes every open session tab and
+  reports how many were closed.
+
+Both are no-ops with a warning toast when session tabs are not enabled in the TUI, and neither
+makes any session or message requests: “running” comes from the host’s own session status cache.
+
+All four palette commands of this plugin — the two above, **Toggle session usage details**, and
+**Open session details page** — remember the last few you ran and are promoted in the palette’s
+`Suggested` group when you reopen it. This only covers this plugin’s own commands (the host
+palette exposes no execution history for other commands), repeats collapse to one entry, and the
+list resets when the TUI restarts.
+
 ## The throughput footer
 
 ```

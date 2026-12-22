@@ -1,7 +1,7 @@
 import { Plugin } from "opentui:runtime-module:%40opencode%2Fplugin%2Ftui";
 import type { Destination } from "@opencode/plugin/tui/context";
 import { TextAttributes } from "opentui:runtime-module:%40opentui%2Fcore";
-import type { ModelInfo } from "@opencode/client";
+import type { ModelInfo, SessionInfo } from "@opencode/client";
 import { Show, createEffect, createSignal } from "opentui:runtime-module:solid-js";
 import { h } from "./jsx";
 import {
@@ -10,6 +10,8 @@ import {
   EMPTY_DETAILS,
   fetchAssistantMessages,
   fetchDescendants,
+  pushRecentCommand,
+  runningRootSessionIDs,
   sumSessions,
   type SessionDetails,
 } from "./usage";
@@ -39,6 +41,8 @@ const TOGGLE_COMMAND = "session.usage.details";
 const MAX_MODEL_LABEL = 18;
 const DETAILS_PAGE = "session-usage-details";
 const PAGE_COMMAND = "session.usage.page";
+const OPEN_RUNNING_TABS_COMMAND = "session.tabs.openRunning";
+const CLOSE_ALL_TABS_COMMAND = "session.tabs.closeAll";
 const OPEN_LINK_LABEL = "⤺ open session details";
 
 export interface UsageState {
@@ -690,7 +694,81 @@ export default Plugin.define({
       },
     });
 
+    // This plugin's recently executed palette commands, most-recent-first.
+    // Reading it in the keymap-layer factory below subscribes that factory, so
+    // running a command re-registers the layer with it promoted as `suggested`
+    // in the host palette. In-memory only, like the expanded summary block.
+    const [recentCommands, setRecentCommands] = createSignal<string[]>([]);
+    const markRecent = (commandID: string) => {
+      setRecentCommands((recent) => pushRecentCommand(recent, commandID));
+    };
+
+    const notifyTabs = (message: string, variant: "info" | "warning") => {
+      context.ui.toast?.show({ title: "Session tabs", message, variant });
+    };
+
+    const openRunningSessionTabs = () => {
+      const tabs = context.ui.tabs;
+      if (!tabs?.enabled()) {
+        notifyTabs("Session tabs are not enabled in this TUI.", "warning");
+        return;
+      }
+      let sessions: SessionInfo[] = [];
+      try {
+        sessions = context.data.session?.list() ?? [];
+      } catch {
+        sessions = [];
+      }
+      const ids = runningRootSessionIDs(sessions, (sessionID) => !isIdle(sessionID));
+      // The current session may be missing from the cached list; include it when running.
+      if (lastSessionID && !isIdle(lastSessionID)) {
+        let rootID = lastSessionID;
+        try {
+          rootID = context.data.session?.root(lastSessionID) || lastSessionID;
+        } catch {
+          rootID = lastSessionID;
+        }
+        if (!ids.includes(rootID)) ids.unshift(rootID);
+      }
+      const alreadyOpen = new Set(tabs.list().map((tab) => tab.sessionID));
+      let opened = 0;
+      for (const sessionID of ids) {
+        if (alreadyOpen.has(sessionID)) continue;
+        if (tabs.open(sessionID)) opened += 1;
+      }
+      if (ids.length === 0) {
+        notifyTabs("No running sessions to open.", "info");
+      } else if (opened === 0) {
+        notifyTabs("All running sessions are already open in tabs.", "info");
+      } else {
+        notifyTabs(`Opened ${opened} running session tab${opened === 1 ? "" : "s"}.`, "info");
+      }
+    };
+
+    const closeAllSessionTabs = () => {
+      const tabs = context.ui.tabs;
+      if (!tabs?.enabled()) {
+        notifyTabs("Session tabs are not enabled in this TUI.", "warning");
+        return;
+      }
+      // Snapshot first: closing the active tab focuses the next one, so the
+      // live list shifts under the loop. Close by ID from the snapshot.
+      const openTabs = [...tabs.list()];
+      let closed = 0;
+      for (const tab of openTabs) {
+        if (tabs.close(tab.sessionID)) closed += 1;
+      }
+      if (openTabs.length === 0) {
+        notifyTabs("No session tabs are open.", "info");
+      } else {
+        notifyTabs(`Closed ${closed} session tab${closed === 1 ? "" : "s"}.`, "info");
+      }
+    };
+
+    // `mode: "global"` is load-bearing: the palette lists only commands reachable in its modal
+    // mode, so palette commands in a base-mode layer never appear there (upstream #66570).
     context.keymap.layer(() => ({
+      mode: "global",
       commands: [
         {
           id: TOGGLE_COMMAND,
@@ -700,7 +778,11 @@ export default Plugin.define({
           bind: false,
           palette: true,
           slash: { name: "usage" },
-          run: toggleDetails,
+          suggested: recentCommands().includes(TOGGLE_COMMAND),
+          run: () => {
+            markRecent(TOGGLE_COMMAND);
+            toggleDetails();
+          },
         },
         {
           id: PAGE_COMMAND,
@@ -709,7 +791,37 @@ export default Plugin.define({
           group: "session",
           bind: false,
           palette: true,
-          run: () => openPage(lastSessionID),
+          suggested: recentCommands().includes(PAGE_COMMAND),
+          run: () => {
+            markRecent(PAGE_COMMAND);
+            openPage(lastSessionID);
+          },
+        },
+        {
+          id: OPEN_RUNNING_TABS_COMMAND,
+          title: "Open all running sessions in tabs",
+          description: "Open a tab for every running session without switching away from the current one",
+          group: "session",
+          bind: false,
+          palette: true,
+          suggested: recentCommands().includes(OPEN_RUNNING_TABS_COMMAND),
+          run: () => {
+            markRecent(OPEN_RUNNING_TABS_COMMAND);
+            openRunningSessionTabs();
+          },
+        },
+        {
+          id: CLOSE_ALL_TABS_COMMAND,
+          title: "Close all session tabs",
+          description: "Close every open session tab",
+          group: "session",
+          bind: false,
+          palette: true,
+          suggested: recentCommands().includes(CLOSE_ALL_TABS_COMMAND),
+          run: () => {
+            markRecent(CLOSE_ALL_TABS_COMMAND);
+            closeAllSessionTabs();
+          },
         },
       ],
     }));

@@ -329,6 +329,59 @@ export function sumSessions(
   return t;
 }
 
+/**
+ * Root session IDs that have a running member, for tab opening: tabs name root
+ * sessions, so a running subagent pulls in its root even when the root itself
+ * reads idle, and duplicates (root and child both running) collapse to one.
+ * Archived roots are skipped, including when only a descendant reports running.
+ * First-seen order is preserved so callers open tabs in a stable sequence.
+ */
+export function runningRootSessionIDs(
+  sessions: ReadonlyArray<Pick<SessionInfo, "id" | "parentID" | "time">>,
+  isRunning: (sessionID: string) => boolean,
+): string[] {
+  const byID = new Map(sessions.filter((session) => session.id).map((session) => [session.id, session]));
+  const rootIDOf = (session: (typeof sessions)[number]): string => {
+    let current = session;
+    const seen = new Set<string>([session.id]);
+    while (current.parentID && !seen.has(current.parentID)) {
+      const parent = byID.get(current.parentID);
+      if (!parent) return current.parentID;
+      seen.add(parent.id);
+      current = parent;
+    }
+    return current.id;
+  };
+
+  const out: string[] = [];
+  const seenRoots = new Set<string>();
+  for (const session of sessions) {
+    if (!session.id || session.time?.archived !== undefined) continue;
+    if (!isRunning(session.id)) continue;
+    const rootID = rootIDOf(session);
+    if (!rootID || seenRoots.has(rootID)) continue;
+    if (byID.get(rootID)?.time?.archived !== undefined) continue;
+    seenRoots.add(rootID);
+    out.push(rootID);
+  }
+  return out;
+}
+
+/**
+ * Most-recent-first command history for palette promotion: the executed
+ * command moves to the front, repeats collapse, and the list is capped so a
+ * long session does not promote commands the user ran hours ago.
+ */
+export function pushRecentCommand(
+  recent: ReadonlyArray<string>,
+  commandID: string,
+  limit = 5,
+): string[] {
+  if (limit <= 0) return [];
+  if (!commandID) return recent.slice(0, limit);
+  return [commandID, ...recent.filter((id) => id !== commandID)].slice(0, limit);
+}
+
 function tokenSum(tokens: TokenUsageInfo | undefined): number {
   if (!tokens) return 0;
   return tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write;

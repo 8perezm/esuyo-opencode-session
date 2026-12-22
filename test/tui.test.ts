@@ -19,6 +19,8 @@ import {
   estimateCost,
   fetchAssistantMessages,
   fetchDescendants,
+  pushRecentCommand,
+  runningRootSessionIDs,
   sumSessions,
 } from "../usage";
 import {
@@ -626,6 +628,161 @@ describe("expanded session details", () => {
 
     expect(estimateCacheSavings([message], [model])).toBeCloseTo(0.000027);
     expect(estimateCacheSavings([message], [])).toBe(0);
+  });
+});
+
+describe("running session tabs", () => {
+  test("recent command history moves repeats to the front and caps at five", () => {
+    let recent: string[] = [];
+    for (const id of ["a", "b", "c", "a", "d", "e", "f"]) recent = pushRecentCommand(recent, id);
+    expect(recent).toEqual(["f", "e", "d", "a", "c"]);
+    expect(pushRecentCommand(recent, "")).toEqual(recent);
+    expect(pushRecentCommand(recent, "z", 0)).toEqual([]);
+  });
+
+  test("collects running roots once, pulling roots in via running descendants", () => {
+    const child = (id: string, parentID: string) => ({ ...session(id), parentID });
+    const archived = { ...session("archived-root"), time: { created: 0, updated: 0, archived: 1 } };
+    const sessions = [
+      session("root-a"),
+      child("child-a", "root-a"),
+      session("idle-root"),
+      child("child-b", "root-b"),
+      session("root-b"),
+      archived,
+      child("child-archived", "archived-root"),
+      child("orphan", "missing-root"),
+      session("root-a"),
+    ];
+    const running = new Set(["root-a", "child-a", "child-b", "archived-root", "child-archived", "orphan"]);
+    expect(runningRootSessionIDs(sessions, (id) => running.has(id))).toEqual([
+      "root-a",
+      "root-b",
+      "missing-root",
+    ]);
+  });
+
+  test("open-all and close-all commands drive the host tabs API", () => {
+    const client = clientFor({}, {});
+    const color = RGBA.fromHex("#c6d0f5");
+    const layers: Array<{ mode?: string; commands: Array<{ id?: string; suggested?: boolean; run?: () => void }> }> = [];
+    const factories: Array<() => (typeof layers)[number]> = [];
+    const toasts: Array<{ message: string; variant?: string }> = [];
+    let tabsEnabled = true;
+    const openTabs = ["already-open"];
+    const closed: string[] = [];
+    let focused: string | undefined;
+    const statuses: Record<string, "idle" | "running"> = {
+      "already-open": "running",
+      running1: "running",
+      "running1-child": "running",
+      idle1: "idle",
+      root2: "idle",
+      "root2-child": "running",
+    };
+    const known = [
+      session("already-open"),
+      session("running1"),
+      { ...session("running1-child"), parentID: "running1" },
+      session("idle1"),
+      session("root2"),
+      { ...session("root2-child"), parentID: "root2" },
+    ];
+    const context = {
+      client,
+      location: { directory: "/" },
+      data: {
+        on: () => () => undefined,
+        session: {
+          list: () => known,
+          status: (id: string) => statuses[id] ?? "idle",
+          root: (id: string) => known.find((entry) => entry.id === id)?.parentID ?? id,
+        },
+      },
+      ui: {
+        slot: () => () => undefined,
+        toast: { show: (options: { message: string; variant?: string }) => { toasts.push(options); } },
+        router: {
+          register: () => () => undefined,
+          navigate: () => undefined,
+          current: () => ({ type: "session", sessionID: "already-open" }),
+        },
+        tabs: {
+          enabled: () => tabsEnabled,
+          list: () => openTabs.map((sessionID) => ({ sessionID, active: false, busy: false, attention: false })),
+          open: (sessionID: string) => {
+            if (openTabs.includes(sessionID)) return false;
+            openTabs.push(sessionID);
+            return true;
+          },
+          focus: (sessionID: string) => { focused = sessionID; return true; },
+          move: () => true,
+          close: (sessionID?: string) => {
+            const index = sessionID ? openTabs.indexOf(sessionID) : 0;
+            if (index < 0 || index >= openTabs.length) return false;
+            closed.push(openTabs[index]!);
+            openTabs.splice(index, 1);
+            return true;
+          },
+        },
+      },
+      keymap: {
+        layer(factory: () => (typeof layers)[number]) { factories.push(factory); layers.push(factory()); },
+        mode: { current: () => "base", push: () => () => undefined },
+      },
+      theme: {
+        text: {
+          base: color, muted: color,
+          feedback: { info: { base: color }, warning: { base: color }, error: { base: color } },
+        },
+        border: { base: color },
+      },
+    } as unknown as Context;
+
+    const cleanup = plugin.setup(context) as () => void;
+    try {
+      const commands = layers[0]!.commands;
+      const command = (id: string) => commands.find((entry) => entry.id === id)!;
+      const suggestedFor = (id: string) =>
+        factories[0]!().commands.find((entry) => entry.id === id)!.suggested;
+      // Global mode keeps palette commands reachable while the palette's modal mode is active.
+      expect(layers[0]!.mode).toBe("global");
+      expect(command("session.tabs.openRunning").run).toBeTypeOf("function");
+      expect(command("session.tabs.closeAll").run).toBeTypeOf("function");
+      expect(suggestedFor("session.tabs.openRunning")).toBe(false);
+      expect(suggestedFor("session.tabs.closeAll")).toBe(false);
+
+      command("session.tabs.openRunning").run!();
+      expect(suggestedFor("session.tabs.openRunning")).toBe(true);
+      expect(suggestedFor("session.tabs.closeAll")).toBe(false);
+      expect(openTabs).toEqual(["already-open", "running1", "root2"]);
+      expect(focused).toBeUndefined();
+      expect(toasts.at(-1)?.message).toContain("Opened 2 running session tabs");
+
+      // Already-open running sessions are not reopened.
+      command("session.tabs.openRunning").run!();
+      expect(openTabs).toEqual(["already-open", "running1", "root2"]);
+      expect(toasts.at(-1)?.message).toContain("already open");
+
+      command("session.tabs.closeAll").run!();
+      expect(suggestedFor("session.tabs.closeAll")).toBe(true);
+      expect(openTabs).toEqual([]);
+      expect(closed).toEqual(["already-open", "running1", "root2"]);
+      expect(toasts.at(-1)?.message).toContain("Closed 3 session tabs");
+
+      command("session.tabs.closeAll").run!();
+      expect(toasts.at(-1)?.message).toContain("No session tabs are open");
+
+      // With tabs disabled both commands warn and change nothing.
+      openTabs.push("running1");
+      tabsEnabled = false;
+      command("session.tabs.openRunning").run!();
+      command("session.tabs.closeAll").run!();
+      expect(openTabs).toEqual(["running1"]);
+      expect(toasts.at(-1)?.variant).toBe("warning");
+    } finally {
+      cleanup();
+    }
   });
 });
 
