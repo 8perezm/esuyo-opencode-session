@@ -34,6 +34,77 @@ export function bar(fraction: number, width = 8): string {
   return "#".repeat(Math.min(filled, width)) + "-".repeat(width - Math.min(filled, width));
 }
 
+export interface FlowCell {
+  /** Distance behind the scanner head (0 = head); negative or >= trail length renders inactive. */
+  trail: number;
+  /** Inactive-cell fade factor for this frame (host ramps it with scanner movement). */
+  fade: number;
+}
+
+/**
+ * One frame of the host's Knight-Rider flow bar (ui/spinner `blocks` style):
+ * a bright head sweeps across, holds at the far end, sweeps back, then holds
+ * at the start while the trail fades out. Defaults match the host spinner in
+ * the prompt footer: width 8, 9 hold-end frames, 30 hold-start frames.
+ */
+export function flowFrame(
+  frame: number,
+  width = 8,
+  trailLength = 6,
+  holdEnd = 9,
+  holdStart = 30,
+  minAlpha = 0.3,
+): FlowCell[] {
+  if (width <= 0) return [];
+  const cycle = width + holdEnd + Math.max(0, width - 1) + holdStart;
+  const step = Number.isFinite(frame) ? Math.floor(frame) : 0;
+  const index = ((step % cycle) + cycle) % cycle;
+
+  let activePosition: number;
+  let holding = false;
+  let holdProgress = 0;
+  let holdTotal = 0;
+  let movementProgress = 0;
+  let movementTotal = 0;
+  let forward = true;
+  if (index < width) {
+    activePosition = index;
+    movementProgress = index;
+    movementTotal = width;
+  } else if (index < width + holdEnd) {
+    activePosition = width - 1;
+    holding = true;
+    holdProgress = index - width;
+    holdTotal = holdEnd;
+  } else if (index < width + holdEnd + Math.max(0, width - 1)) {
+    const backwardIndex = index - width - holdEnd;
+    activePosition = width - 2 - backwardIndex;
+    forward = false;
+    movementProgress = backwardIndex;
+    movementTotal = Math.max(0, width - 1);
+  } else {
+    activePosition = 0;
+    holding = true;
+    holdProgress = index - width - holdEnd - Math.max(0, width - 1);
+    holdTotal = holdStart;
+    forward = false;
+  }
+
+  let fade = 1;
+  if (holding && holdTotal > 0) {
+    fade = Math.max(minAlpha, 1 - Math.min(holdProgress / holdTotal, 1) * (1 - minAlpha));
+  } else if (!holding && movementTotal > 0) {
+    const progress = Math.min(movementProgress / Math.max(1, movementTotal - 1), 1);
+    fade = minAlpha + progress * (1 - minAlpha);
+  }
+
+  return Array.from({ length: width }, (_, charIndex) => {
+    const distance = forward ? activePosition - charIndex : charIndex - activePosition;
+    const trail = holding ? distance + holdProgress : distance;
+    return { trail: trail >= 0 && trail < trailLength ? trail : -1, fade };
+  });
+}
+
 export function clip(value: string, max: number): string {
   return value.length <= max ? value : value.slice(0, Math.max(0, max - 1)) + "…";
 }

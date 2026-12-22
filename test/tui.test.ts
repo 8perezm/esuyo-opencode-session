@@ -10,7 +10,7 @@ import type {
   OpenCodeClient,
   SessionInfo as Session,
 } from "@opencode/client";
-import { bar, clipMiddle, wrapText } from "../format";
+import { bar, clipMiddle, flowFrame, wrapText } from "../format";
 import {
   combineCosts,
   computeDetails,
@@ -628,6 +628,22 @@ describe("expanded session details", () => {
 
     expect(estimateCacheSavings([message], [model])).toBeCloseTo(0.000027);
     expect(estimateCacheSavings([message], [])).toBe(0);
+  });
+});
+
+describe("activity flow bar", () => {
+  test("sweeps forward, holds, sweeps back, and fades during the start hold", () => {
+    const trails = (frame: number) => flowFrame(frame).map((cell) => cell.trail);
+    expect(trails(0)).toEqual([0, -1, -1, -1, -1, -1, -1, -1]);
+    expect(trails(3)).toEqual([3, 2, 1, 0, -1, -1, -1, -1]);
+    expect(trails(8)).toEqual([7, 6, 5, 4, 3, 2, 1, 0].map((value) => (value < 6 ? value : -1)));
+    // Cycle is 8 forward + 9 hold-end + 7 backward + 30 hold-start = 54 frames.
+    expect(trails(54)).toEqual(trails(0));
+    expect(trails(-1)).toEqual(trails(53));
+    expect(trails(53)).toEqual([-1, -1, -1, -1, -1, -1, -1, -1]);
+    expect(flowFrame(0)[0]!.fade).toBeCloseTo(0.3);
+    expect(flowFrame(8)[0]!.fade).toBeCloseTo(1);
+    expect(flowFrame(0, 0)).toEqual([]);
   });
 });
 
@@ -1726,6 +1742,95 @@ describe("throughput tracker", () => {
     expect(sidebarRemoved).toBe(true);
     expect(handlers.size).toBe(0);
   });
+});
+
+test("footer flow bar is green only while the session waits on a subagent or background shell", async () => {
+  const client = clientFor({}, {});
+  const blue = RGBA.fromHex("#58a6ff");
+  const green = RGBA.fromHex("#3fb950");
+  const muted = RGBA.fromHex("#949cbb");
+  let footerRender: ((input: { sessionID?: string }) => unknown) | undefined;
+  const statuses: Record<string, "idle" | "running"> = { root: "idle", child: "running" };
+  let shells: Array<{ status: string }> = [];
+  const context = {
+    client,
+    location: { directory: "/" },
+    data: {
+      on: () => () => undefined,
+      session: {
+        status: (id: string) => statuses[id] ?? "idle",
+        family: () => ["root", "child"],
+      },
+      shell: { list: () => shells },
+    },
+    ui: {
+      slot(value: { append?: string; render: (input: { sessionID?: string }) => unknown }) {
+        if (value.append === "prompt.footer.status") footerRender = value.render;
+        return () => undefined;
+      },
+      router: {
+        register: () => () => undefined,
+        navigate: () => undefined,
+        current: () => ({ type: "session", sessionID: "root" }),
+      },
+    },
+    keymap: { layer: () => undefined, mode: { current: () => "base", push: () => () => undefined } },
+    theme: {
+      text: {
+        base: muted, muted,
+        feedback: {
+          info: { base: blue }, warning: { base: muted }, error: { base: muted }, success: { base: green },
+        },
+      },
+      border: { base: muted },
+    },
+  } as unknown as Context;
+
+  const cleanup = plugin.setup(context) as () => void;
+  try {
+    // Root idle, subagent running: green bar.
+    const waiting = await testRender(() => footerRender!({ sessionID: "root" }) as never, {
+      width: 60, height: 4,
+    });
+    try {
+      await waiting.waitForFrame((frame) => frame.includes("■"));
+      const spans = waiting.captureSpans().lines.flatMap((line) => line.spans);
+      expect(spans.find((span) => span.text.includes("■"))?.fg.equals(green)).toBe(true);
+      expect(waiting.captureCharFrame()).toContain("TPS -");
+    } finally {
+      await waiting.dispose();
+    }
+
+    // Root running: hidden — the host bar by `esc interrupt` owns this state,
+    // so the two never appear together.
+    statuses.root = "running";
+    statuses.child = "idle";
+    const working = await testRender(() => footerRender!({ sessionID: "root" }) as never, {
+      width: 60, height: 4,
+    });
+    try {
+      await working.waitForFrame((frame) => frame.includes("TPS -"));
+      expect(working.captureCharFrame()).not.toContain("■");
+    } finally {
+      await working.dispose();
+    }
+
+    // Root idle again, descendant idle, but a background shell is running: green.
+    statuses.root = "idle";
+    shells = [{ status: "running" }];
+    const background = await testRender(() => footerRender!({ sessionID: "root" }) as never, {
+      width: 60, height: 4,
+    });
+    try {
+      await background.waitForFrame((frame) => frame.includes("■"));
+      const spans = background.captureSpans().lines.flatMap((line) => line.spans);
+      expect(spans.find((span) => span.text.includes("■"))?.fg.equals(green)).toBe(true);
+    } finally {
+      await background.dispose();
+    }
+  } finally {
+    cleanup();
+  }
 });
 
 describe("footer throughput end to end", () => {

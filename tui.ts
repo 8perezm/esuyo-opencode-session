@@ -1,6 +1,6 @@
 import { Plugin } from "opentui:runtime-module:%40opencode%2Fplugin%2Ftui";
 import type { Destination } from "@opencode/plugin/tui/context";
-import { TextAttributes } from "opentui:runtime-module:%40opentui%2Fcore";
+import { RGBA, TextAttributes } from "opentui:runtime-module:%40opentui%2Fcore";
 import type { ModelInfo, SessionInfo } from "@opencode/client";
 import { Show, createEffect, createSignal } from "opentui:runtime-module:solid-js";
 import { h } from "./jsx";
@@ -33,10 +33,13 @@ import {
   type TrackerState,
 } from "./tps";
 import { DetailsPage, UsageRow } from "./details-page";
-import { clip, errorMessage, fmt, fmtCost, fmtDuration } from "./format";
+import { clip, errorMessage, flowFrame, fmt, fmtCost, fmtDuration } from "./format";
 
 const id = "esuyo-opencode-session";
 const REFRESH_DELAY_MS = 200;
+const FLOW_TICK_MS = 40;
+const FLOW_WIDTH = 8;
+const FLOW_TRAIL = 6;
 const TOGGLE_COMMAND = "session.usage.details";
 const MAX_MODEL_LABEL = 18;
 const DETAILS_PAGE = "session-usage-details";
@@ -252,6 +255,40 @@ export default Plugin.define({
       return statusTextFor(tpsTracker, sessionID, isIdle(sessionID));
     };
 
+    // Green activity flow bar next to the TPS text, shown only while this
+    // session is stationary (idle) but work continues elsewhere: a running
+    // subagent/background descendant, or a running background shell at this
+    // location — the gap where the host's own bar by `esc interrupt` goes
+    // dark. Never shown while the session itself runs (the host bar owns
+    // that), so the two never appear together. Bumped on a short interval
+    // only while showing, so an idle footer costs no extra re-renders.
+    const [flowTick, bumpFlowTick] = createSignal(0);
+    const bumpFlow = () => bumpFlowTick((value) => value + 1);
+    const descendantRunning = (sessionID: string): boolean => {
+      const ids = new Set(knownSessionIDs);
+      try {
+        for (const id of context.data.session?.family(sessionID) ?? []) ids.add(id);
+      } catch {
+        // The tracked family alone still covers the check.
+      }
+      ids.delete(sessionID);
+      return [...ids].some((id) => !isIdle(id));
+    };
+    const backgroundShellRunning = (): boolean => {
+      try {
+        // The plugin Data API links shells by location, not by session.
+        return (context.data.shell?.list(context.location) ?? []).some((shell) => shell.status === "running");
+      } catch {
+        return false;
+      }
+    };
+    const indicatorFor = (sessionID: string): boolean => {
+      // Reading the tick subscribes the bar to animation frames.
+      flowTick();
+      if (!isIdle(sessionID)) return false;
+      return descendantRunning(sessionID) || backgroundShellRunning();
+    };
+
     const sampleDelta = (sessionID: string, messageID: string, delta: string, at: number) => {
       // Stamp samples with the host clock, the same clock step timings use,
       // so replayed or slightly delayed events stay consistent.
@@ -317,6 +354,9 @@ export default Plugin.define({
       if (pruneSamples(tpsTracker)) bumpTps();
       else bumpTps();
     }, 1000);
+    const flowTimer = setInterval(() => {
+      if (lastSessionID && indicatorFor(lastSessionID)) bumpFlow();
+    }, FLOW_TICK_MS);
 
     const stopSlot = context.ui.slot({
       append: "sidebar.content",
@@ -687,9 +727,47 @@ export default Plugin.define({
       render: (input) => {
         const sessionID = input.sessionID;
         if (!sessionID) return null;
-        return h("text", {
-          fg: context.theme.text.muted,
-          children: () => tpsStatusText(sessionID),
+        // Per-cell shading mirrors the host spinner's trail derivation: full
+        // head, slight bloom one step back, exponential alpha decay behind,
+        // inactive cells at 60% of the frame fade.
+        const cellColor = (index: number): RGBA => {
+          const cell = flowFrame(flowTick(), FLOW_WIDTH, FLOW_TRAIL)[index]!;
+          const base = context.theme.text.feedback.success?.base ?? context.theme.text.feedback.info.base;
+          if (cell.trail === 1) {
+            return RGBA.fromValues(
+              Math.min(1, base.r * 1.15),
+              Math.min(1, base.g * 1.15),
+              Math.min(1, base.b * 1.15),
+              0.9,
+            );
+          }
+          if (cell.trail > 1) return RGBA.fromValues(base.r, base.g, base.b, Math.pow(0.65, cell.trail - 1));
+          if (cell.trail === 0) return RGBA.fromValues(base.r, base.g, base.b, 1);
+          return RGBA.fromValues(base.r, base.g, base.b, 0.6 * cell.fade);
+        };
+        const cellGlyph = (index: number): string =>
+          flowFrame(flowTick(), FLOW_WIDTH, FLOW_TRAIL)[index]!.trail >= 0 ? "■" : "⬝";
+        return h("box", {
+          flexDirection: "row",
+          gap: 1,
+          children: [
+            h(Show, {
+              get when() {
+                return indicatorFor(sessionID);
+              },
+              children: (_show: unknown) =>
+                h("box", {
+                  flexDirection: "row",
+                  children: Array.from({ length: FLOW_WIDTH }, (_, index) =>
+                    h("text", { fg: () => cellColor(index), children: () => cellGlyph(index) }),
+                  ),
+                }),
+            }),
+            h("text", {
+              fg: context.theme.text.muted,
+              children: () => tpsStatusText(sessionID),
+            }),
+          ],
         });
       },
     });
@@ -845,6 +923,7 @@ export default Plugin.define({
       disposed = true;
       if (refreshTimer) clearTimeout(refreshTimer);
       clearInterval(tpsTimer);
+      clearInterval(flowTimer);
       stopUsageUpdate();
       stopExecution();
       stopSessionCreated();

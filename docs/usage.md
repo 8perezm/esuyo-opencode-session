@@ -184,6 +184,14 @@ TPS 62.4 | AVG 58.1 | TTFT 0.9s | GAP 12.3s
 | `TTFT` | Session-average time from request start to first token. |
 | `GAP` | Time since the previous step finished — model step or tool phase — when this step started, including user think-time. `-` until the second step starts. |
 
+Just left of the throughput text, a flow bar replicating the host’s bar by `esc interrupt` (the
+same 8-cell bidirectional `blocks` scanner, at the host’s 40 ms frame rate) tracks activity the
+host bar can’t show. It flows **green** only while this session is stationary (idle) but work
+continues elsewhere — a subagent/background descendant still running, or a background shell
+running at this location — the “waiting on a subagent” gap where the host bar goes dark. While
+the session itself is running it stays hidden, so the two bars never appear together; it is also
+hidden when nothing is running at all.
+
 GAP is measured at every step start against the previous step's end, so tool
 execution phases count as responses: a slow tool, a slow approval, or idle
 queueing shows up as gap on the next step rather than hiding inside one number
